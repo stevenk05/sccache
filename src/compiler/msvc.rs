@@ -669,6 +669,20 @@ fn without_cl_env_vars(env_vars: &[(OsString, OsString)]) -> Vec<(OsString, OsSt
         .collect()
 }
 
+/// The file that an `/Fo` or `/Fd` value names. The documented `/Fo:x.obj` names `x.obj`, which
+/// is the file clang-cl writes. `None` for a value that names nothing, or still starts with a colon.
+fn msvc_named_file(value: &Path) -> Option<PathBuf> {
+    let named = match value.as_os_str().to_str().and_then(|s| s.strip_prefix(':')) {
+        Some(rest) => PathBuf::from(rest),
+        None => value.to_path_buf(),
+    };
+    let still_colon = named
+        .as_os_str()
+        .to_str()
+        .is_some_and(|s| s.starts_with(':'));
+    (!named.as_os_str().is_empty() && !still_colon).then_some(named)
+}
+
 pub fn parse_arguments(
     arguments: &[OsString],
     cwd: &Path,
@@ -723,19 +737,27 @@ pub fn parse_arguments(
                 common_args.push(arg.to_os_string());
             }
             Some(Output(out)) => {
-                output_arg = Some(out.clone());
+                let Some(out) = msvc_named_file(out) else {
+                    cannot_cache!("output path")
+                };
                 // Can't usefully cache output that goes to nul anyway,
                 // and it breaks reading entries from cache.
                 if out.as_os_str() == "nul" {
                     cannot_cache!("output to nul")
                 }
+                output_arg = Some(out);
             }
             Some(DepFile(p)) => {
                 depfile = Some(p.clone());
                 // The preprocessor writes the dependency file, and a preprocessor cache hit skips it.
                 too_hard_for_preprocessor_cache_mode = Some(arg.to_os_string());
             }
-            Some(ProgramDatabase(p)) => pdb = Some(p.clone()),
+            Some(ProgramDatabase(p)) => {
+                let Some(p) = msvc_named_file(p) else {
+                    cannot_cache!("pdb path")
+                };
+                pdb = Some(p);
+            }
             Some(DebugInfo) => debug_info = true,
             Some(PreprocessorArgument(_))
             | Some(PreprocessorArgumentPath(_))
@@ -2138,6 +2160,43 @@ mod test {
         assert_eq!(
             CompilerArguments::CannotCache("multiple input files", Some("[\"-fPIC\"]".to_string())),
             parse_arguments_clang(args)
+        );
+    }
+
+    #[test]
+    fn parse_argument_output_with_colon_names_the_file() {
+        let args = ovec!["-c", "foo.c", "/Fo:foo.obj"];
+        let ParsedArguments { outputs, .. } = match parse_arguments(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: PathBuf::from("foo.obj"),
+                    optional: false
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn parse_argument_output_and_pdb_without_a_name_cannot_cache() {
+        for args in [
+            ovec!["-c", "foo.c", "/Fo::foo.obj"],
+            ovec!["-c", "foo.c", "/Fo"],
+            ovec!["-c", "foo.c", "/Fo:"],
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("output path", None),
+                parse_arguments(args)
+            );
+        }
+        assert_eq!(
+            CompilerArguments::CannotCache("pdb path", None),
+            parse_arguments(ovec!["-c", "foo.c", "-Zi", "/Fd::foo.pdb", "/Fofoo.obj"])
         );
     }
 
