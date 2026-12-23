@@ -150,16 +150,22 @@ impl Digest {
     }
 
     /// Recursively collect all file paths within a directory.
+    ///
+    /// Subdirectories are queued by path and read one at a time, so a deep tree never
+    /// holds a directory handle open per level.
     fn collect_dir_entries(dir: &Path, entries: &mut Vec<PathBuf>) -> Result<()> {
-        for entry in std::fs::read_dir(dir)
-            .with_context(|| format!("Failed to read directory for hashing: {dir:?}"))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                Self::collect_dir_entries(&path, entries)?;
-            } else {
-                entries.push(path);
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir)
+                .with_context(|| format!("Failed to read directory for hashing: {dir:?}"))?
+            {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    entries.push(path);
+                }
             }
         }
         Ok(())
@@ -2316,6 +2322,23 @@ mod tests {
         assert_eq!(tested_cases, (alphabet.len() + 1).pow(3) - 1);
         let empty_result = super::ascii_unescape_default(&[]).unwrap();
         assert!(empty_result.is_empty(), "{:?}", empty_result);
+    }
+
+    #[test]
+    fn test_collect_dir_entries_deep_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deepest = dir.path().to_path_buf();
+        for _ in 0..300 {
+            deepest.push("d");
+        }
+        std::fs::create_dir_all(&deepest).unwrap();
+        std::fs::write(deepest.join("leaf"), b"x").unwrap();
+        std::fs::write(dir.path().join("top"), b"x").unwrap();
+
+        let mut entries = vec![];
+        Digest::collect_dir_entries(dir.path(), &mut entries).unwrap();
+        entries.sort();
+        assert_eq!(entries, vec![deepest.join("leaf"), dir.path().join("top")]);
     }
 
     #[test]
